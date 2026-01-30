@@ -894,6 +894,20 @@ endfunction
 function! s:on_move()
     let s:t_last_move = reltime()
 
+    " Check if we're in continuation mode and hint is shown
+    if get(s:fim_data, 'is_continuation', v:false) && s:fim_hint_shown
+        let l:expected_y = get(s:fim_data, 'pos_y', -1)
+        let l:current_y = line('.')
+
+        " If cursor is still on the expected line, don't hide
+        if l:current_y == l:expected_y
+            return
+        endif
+
+        " User moved to a different line, cancel continuation mode
+        let s:fim_data['is_continuation'] = v:false
+    endif
+
     call llama#fim_hide()
 
     let l:pos_x = col('.') - 1
@@ -1190,6 +1204,7 @@ function! s:fim_render(pos_x, pos_y, data)
 
     let s:fim_data['can_accept'] = l:can_accept
     let s:fim_data['content']    = l:content
+    let s:fim_data['is_continuation'] = v:false
 endfunction
 
 " if accept_type == 'full', accept entire response
@@ -1203,42 +1218,104 @@ function! llama#fim_accept(accept_type)
 
     let l:can_accept = s:fim_data['can_accept']
     let l:content    = s:fim_data['content']
+    let l:is_cont    = get(s:fim_data, 'is_continuation', v:false)
 
     if l:can_accept && len(l:content) > 0
-        " insert suggestion on current line
-        if a:accept_type != 'word'
-            " insert first line of suggestion
-            call setline(l:pos_y, l:line_cur[:(l:pos_x - 1)] . l:content[0])
-        else
-            " insert first word of suggestion
-            let l:suffix = l:line_cur[(l:pos_x):]
-            let l:word = matchstr(l:content[0][:-(len(l:suffix) + 1)], '^\s*\S\+')
-            call setline(l:pos_y, l:line_cur[:(l:pos_x - 1)] . l:word . l:suffix)
-        endif
+        if l:is_cont
+            " Continuation mode: insert content on a new line below
+            let l:new_pos_y = l:pos_y + 1
 
-        " insert rest of suggestion
-        if len(l:content) > 1 && a:accept_type == 'full'
-            call append(l:pos_y, l:content[1:-1])
-        endif
-
-        " move cusor
-        if a:accept_type == 'word'
-            " move cursor to end of word
-            call cursor(l:pos_y, l:pos_x + len(l:word) + 1)
-        elseif a:accept_type == 'line' || len(l:content) == 1
-            " move cursor for 1-line suggestion
-            call cursor(l:pos_y, l:pos_x + len(l:content[0]) + 1)
+            " Set up state BEFORE any autocmd-triggering operations
             if len(l:content) > 1
-                " simulate pressing Enter to move to next line
-                call feedkeys("\<CR>")
+                let s:fim_data['pos_y'] = l:new_pos_y
+                let s:fim_data['content'] = l:content[1:]
+            else
+                let s:fim_data['is_continuation'] = v:false
+            endif
+
+            call append(l:pos_y, l:content[0])
+            call cursor(l:new_pos_y, len(l:content[0]) + 1)
+
+            if len(l:content) > 1
+                call s:fim_render_remaining(l:new_pos_y, l:content[1:])
+                return
             endif
         else
-            " move cursor for multi-line suggestion
-            call cursor(l:pos_y + len(l:content) - 1, len(l:content[-1]) + 1)
+            " Normal mode: insert suggestion on current line
+            if a:accept_type != 'word'
+                call setline(l:pos_y, l:line_cur[:(l:pos_x - 1)] . l:content[0])
+            else
+                let l:suffix = l:line_cur[(l:pos_x):]
+                let l:word = matchstr(l:content[0][:-(len(l:suffix) + 1)], '^\s*\S\+')
+                call setline(l:pos_y, l:line_cur[:(l:pos_x - 1)] . l:word . l:suffix)
+            endif
+
+            if len(l:content) > 1 && a:accept_type == 'full'
+                call append(l:pos_y, l:content[1:-1])
+            endif
+
+            if a:accept_type == 'word'
+                call cursor(l:pos_y, l:pos_x + len(l:word) + 1)
+            elseif a:accept_type == 'line' || len(l:content) == 1
+                " Set up continuation BEFORE moving cursor
+                if len(l:content) > 1
+                    let s:fim_data['is_continuation'] = v:true
+                    let s:fim_data['pos_y'] = l:pos_y
+                    let s:fim_data['content'] = l:content[1:]
+                endif
+
+                call cursor(l:pos_y, l:pos_x + len(l:content[0]) + 1)
+
+                if len(l:content) > 1
+                    call s:fim_render_remaining(l:pos_y, l:content[1:])
+                    return
+                endif
+            else
+                call cursor(l:pos_y + len(l:content) - 1, len(l:content[-1]) + 1)
+            endif
         endif
     endif
 
     call llama#fim_hide()
+endfunction
+
+function! s:fim_render_remaining(pos_y, content)
+    if len(a:content) == 0
+        call llama#fim_hide()
+        return
+    endif
+
+    " Clear existing virtual text
+    let l:bufnr = bufnr('%')
+
+    if s:ghost_text_nvim
+        let l:id_vt_fim = nvim_create_namespace('vt_fim')
+        call nvim_buf_clear_namespace(l:bufnr, l:id_vt_fim, 0, -1)
+
+        " Show remaining lines as virtual lines below
+        call nvim_buf_set_extmark(l:bufnr, l:id_vt_fim, a:pos_y - 1, 0, {
+            \ 'virt_lines': map(copy(a:content), {idx, val -> [[val, 'llama_hl_fim_hint']]})
+            \ })
+    elseif s:ghost_text_vim
+        call prop_remove({'type': s:hlgroup_hint, 'all': v:true})
+        call prop_remove({'type': s:hlgroup_info, 'all': v:true})
+
+        for line in a:content
+            call prop_add(a:pos_y, 0, {
+                \ 'type': s:hlgroup_hint,
+                \ 'text': line,
+                \ 'text_padding_left': s:get_indent(line),
+                \ 'text_align': 'below'
+                \ })
+        endfor
+    endif
+
+    " Re-setup accept shortcuts
+    exe 'inoremap <buffer> ' . g:llama_config.keymap_fim_accept_full . ' <C-O>:call llama#fim_accept(''full'')<CR>'
+    exe 'inoremap <buffer> ' . g:llama_config.keymap_fim_accept_line . ' <C-O>:call llama#fim_accept(''line'')<CR>'
+    exe 'inoremap <buffer> ' . g:llama_config.keymap_fim_accept_word . ' <C-O>:call llama#fim_accept(''word'')<CR>'
+
+    let s:fim_hint_shown = v:true
 endfunction
 
 function! llama#fim_hide()
